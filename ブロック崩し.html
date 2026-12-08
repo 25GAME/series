@@ -1,0 +1,735 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>ブロック崩し DX エンドレス</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; -webkit-user-select: none; }
+    body {
+      background-color: #121212; color: #ffffff;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      min-height: 100vh; overflow: hidden; touch-action: none;
+    }
+    #game-container { position: relative; width: 100%; max-width: 480px; padding: 8px; display: flex; flex-direction: column; align-items: center; }
+    #hud { width: 100%; display: flex; justify-content: space-between; align-items: center; font-size: 0.78rem; font-weight: bold; margin-bottom: 6px; padding: 0 2px; }
+    .hud-group { display: flex; align-items: center; gap: 6px; }
+    .hud-col { display: flex; flex-direction: column; line-height: 1.2; }
+    #bestInfo { color: #f1fa8c; font-size: 0.72rem; }
+    .hud-btn { background: #282a36; color: #f8f8f2; border: 1px solid #6272a4; border-radius: 4px; padding: 4px 7px; font-size: 0.75rem; font-weight: bold; cursor: pointer; }
+    .hud-btn:active { background: #44475a; }
+    canvas { background-color: #1e1e2e; border: 2px solid #44475a; border-radius: 8px; width: 100%; height: auto; display: block; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5); }
+    #controls-hint { margin-top: 8px; font-size: 0.75rem; color: #a0a0b0; text-align: center; line-height: 1.4; }
+  </style>
+</head>
+<body>
+
+<div id="game-container">
+  <div id="hud">
+    <div class="hud-group">
+      <span id="stage">STAGE 1</span>
+      <canvas id="livesCanvas" width="108" height="18"></canvas>
+    </div>
+    <div class="hud-col">
+      <span id="score">SCORE: 0</span>
+      <span id="bestInfo">BEST: ST.1 / 0</span>
+    </div>
+    <div class="hud-group">
+      <button id="soundBtn" class="hud-btn">🔊</button>
+      <button id="pauseBtn" class="hud-btn">PAUSE</button>
+    </div>
+  </div>
+  <canvas id="gameCanvas" width="480" height="640"></canvas>
+  <div id="controls-hint">
+    移動: ← → / A・D / ドラッグ ｜ 発射: ↑ / W / Space / タップ ｜ ポーズ: P / Esc
+  </div>
+</div>
+
+<script>
+  const canvas = document.getElementById("gameCanvas");
+  const ctx = canvas.getContext("2d");
+  const livesCanvas = document.getElementById("livesCanvas");
+  const lCtx = livesCanvas.getContext("2d");
+  const scoreEl = document.getElementById("score");
+  const bestInfoEl = document.getElementById("bestInfo");
+  const stageEl = document.getElementById("stage");
+  const pauseBtn = document.getElementById("pauseBtn");
+  const soundBtn = document.getElementById("soundBtn");
+
+  // --- Googleサイト(iframe)対応 3重永続ストレージ ---
+  function loadRecords() {
+    let data = { bestStage: 1, highScore: 0 };
+    // 1. localStorage
+    try {
+      const ls = localStorage.getItem("breakout_dx_records");
+      if (ls) {
+        const parsed = JSON.parse(ls);
+        data.bestStage = Math.max(data.bestStage, parsed.bestStage || 1);
+        data.highScore = Math.max(data.highScore, parsed.highScore || 0);
+      }
+    } catch (e) {}
+    // 2. window.name (iframeリロード耐性)
+    try {
+      if (window.name && window.name.startsWith("BREAKOUT_DX:")) {
+        const parsed = JSON.parse(window.name.slice(12));
+        data.bestStage = Math.max(data.bestStage, parsed.bestStage || 1);
+        data.highScore = Math.max(data.highScore, parsed.highScore || 0);
+      }
+    } catch (e) {}
+    // 3. Cookie (SameSite=None; Secure)
+    try {
+      const match = document.cookie.match(/(?:^|;\s*)breakout_dx=([^;]*)/);
+      if (match) {
+        const parsed = JSON.parse(decodeURIComponent(match[1]));
+        data.bestStage = Math.max(data.bestStage, parsed.bestStage || 1);
+        data.highScore = Math.max(data.highScore, parsed.highScore || 0);
+      }
+    } catch (e) {}
+    return data;
+  }
+
+  function saveRecords(bestStageVal, highScoreVal) {
+    const payload = JSON.stringify({ bestStage: bestStageVal, highScore: highScoreVal });
+    try { localStorage.setItem("breakout_dx_records", payload); } catch (e) {}
+    try { window.name = "BREAKOUT_DX:" + payload; } catch (e) {}
+    try {
+      const secureFlag = location.protocol === "https:" ? "; SameSite=None; Secure" : "";
+      document.cookie = `breakout_dx=${encodeURIComponent(payload)}; max-age=31536000; path=/${secureFlag}`;
+    } catch (e) {}
+  }
+
+  const savedData = loadRecords();
+  let bestStage = savedData.bestStage;
+  let highScore = savedData.highScore;
+
+  // ドット絵ハート配列 (7x6)
+  const HEART_PIXELS = [
+    "0110110",
+    "1111111",
+    "1111111",
+    "0111110",
+    "0011100",
+    "0001000"
+  ];
+
+  let heartShards = [];
+
+  function drawPixelHeart(context, ox, oy, scale, color = "#ff1e1e") {
+    context.fillStyle = color;
+    for (let r = 0; r < HEART_PIXELS.length; r++) {
+      for (let c = 0; c < HEART_PIXELS[r].length; c++) {
+        if (HEART_PIXELS[r][c] === "1") {
+          context.fillRect(ox + c * scale, oy + r * scale, scale, scale);
+        }
+      }
+    }
+  }
+
+  function renderLivesHUD() {
+    lCtx.clearRect(0, 0, livesCanvas.width, livesCanvas.height);
+    for (let i = 0; i < lives; i++) {
+      drawPixelHeart(lCtx, i * 21 + 2, 2, 2.2, "#ff1e1e");
+    }
+  }
+
+  function spawnHeartShatter(lifeIndex) {
+    const startX = 90 + lifeIndex * 24;
+    const startY = 24;
+    for (let r = 0; r < HEART_PIXELS.length; r++) {
+      for (let c = 0; c < HEART_PIXELS[r].length; c++) {
+        if (HEART_PIXELS[r][c] === "1") {
+          const angle = Math.random() * Math.PI * 2;
+          const speed = 1.5 + Math.random() * 4.5;
+          heartShards.push({
+            x: startX + c * 3.5,
+            y: startY + r * 3.5,
+            vx: Math.cos(angle) * speed,
+            vy: Math.sin(angle) * speed - 2.5,
+            size: 4,
+            alpha: 1.0
+          });
+        }
+      }
+    }
+  }
+  let audioCtx = null;
+  let isMuted = false;
+
+  function initAudio() {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === "suspended") audioCtx.resume();
+  }
+
+  function playTone(freq, type, duration, vol = 0.12) {
+    if (isMuted) return;
+    initAudio();
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, audioCtx.currentTime);
+    gain.gain.setValueAtTime(vol, audioCtx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + duration);
+    osc.connect(gain);
+    gain.connect(audioCtx.destination);
+    osc.start();
+    osc.stop(audioCtx.currentTime + duration);
+  }
+
+  const sfx = {
+    paddle: () => playTone(460, "sine", 0.08, 0.14),
+    wall: () => playTone(350, "triangle", 0.08, 0.15),
+    brickHit: () => playTone(520, "triangle", 0.08, 0.11),
+    brickBreak: () => playTone(680, "square", 0.1, 0.09),
+    heal: () => {
+      [523.25, 659.25, 783.99, 1046.50].forEach((f, i) => setTimeout(() => playTone(f, "sine", 0.14, 0.14), i * 65));
+    },
+    powerup: () => { playTone(587, "sine", 0.08); setTimeout(() => playTone(880, "sine", 0.15), 70); },
+    shatter: () => {
+      playTone(180, "square", 0.09, 0.15);
+      setTimeout(() => playTone(110, "sawtooth", 0.25, 0.15), 80);
+    },
+    clear5k: () => {
+      [523.25, 659.25, 783.99, 1046.50, 1318.51].forEach((f, i) => setTimeout(() => playTone(f, "triangle", 0.22, 0.12), i * 85));
+    },
+    gameover: () => {
+      [261.63, 246.94, 220.00, 174.61, 130.81].forEach((f, i) => setTimeout(() => playTone(f, "sine", 0.35, 0.13), i * 180));
+    }
+  };
+
+  soundBtn.addEventListener("click", () => {
+    isMuted = !isMuted;
+    soundBtn.textContent = isMuted ? "🔇" : "🔊";
+  });
+
+  const MAX_LIVES = 5;
+  let score = 0;
+  let lives = 3;
+  let stage = 1;
+  let gameState = "READY";
+  let prevState = "READY";
+  let noItemStreak = 0; // アイテム非排出の連続回数
+
+  function rollNextHealStage(current) {
+    return current + 3 + Math.floor(Math.random() * 3);
+  }
+  let nextHealStage = rollNextHealStage(0);
+
+  let stageLivesLost = 0;
+  let stagePlayFrames = 0;
+  let stageEval = { finalPts: 5000, bonusScore: 350, lifePenalty: 0, timePenalty: 0, seconds: 0 };
+  let clearAnimFrame = 0;
+
+  const paddle = { baseWidth: 84, width: 84, height: 14, x: (canvas.width - 84) / 2, y: canvas.height - 36, speed: 7.5, wideTimer: 0 };
+  let balls = [];
+  let pierceTimer = 0;
+  let items = [];
+
+  const ITEM_TYPES = [
+    { type: "WIDE", label: "W", color: "#50fa7b" },
+    { type: "MULTI", label: "M", color: "#8be9fd" },
+    { type: "PIERCE", label: "P", color: "#f1fa8c" }
+  ];
+
+  const brickConfig = {
+    rows: 6, cols: 7, width: 58, height: 20, padding: 6, offsetTop: 50, offsetLeft: 19,
+    colors: ["#ff5555", "#ffb86c", "#f1fa8c", "#50fa7b", "#8be9fd", "#bd93f9"]
+  };
+  let bricks = [];
+
+  function createBall(x, y, dx, dy) { return { radius: 7, x, y, dx, dy }; }
+
+  function initBricks() {
+    bricks = [];
+    stageLivesLost = 0;
+    stagePlayFrames = 0;
+
+    const rows = Math.min(10, brickConfig.rows + (stage - 1));
+    let healR = -1, healC = -1;
+    if (stage === nextHealStage) {
+      healR = Math.floor(Math.random() * rows);
+      healC = Math.floor(Math.random() * brickConfig.cols);
+      nextHealStage = rollNextHealStage(stage);
+    }
+
+    for (let r = 0; r < rows; r++) {
+      bricks[r] = [];
+      for (let c = 0; c < brickConfig.cols; c++) {
+        let hp = 1;
+        if (stage === 2 && r < 2) hp = 2;
+        if (stage >= 3) {
+          if (r === 0) hp = 3;
+          else if (r < 3) hp = 2;
+        }
+        if (stage >= 4) {
+          const extraLevels = stage - 3;
+          const fullPasses = Math.floor(extraLevels / rows);
+          const remainder = extraLevels % rows;
+          hp += fullPasses + (r < remainder ? 1 : 0);
+        }
+        hp = Math.min(99, hp);
+        const isHeal = (r === healR && c === healC);
+        bricks[r][c] = {
+          x: 0, y: 0,
+          hp: isHeal ? 1 : hp,
+          maxHp: isHeal ? 1 : hp,
+          isHeal: isHeal,
+          color: isHeal ? "#ff79c6" : brickConfig.colors[r % brickConfig.colors.length]
+        };
+      }
+    }
+  }
+
+  function calculateStageEvaluation() {
+    const seconds = Math.floor(stagePlayFrames / 60);
+    const lifePenalty = stageLivesLost * 600;
+    const timePenalty = seconds >= 300 ? 1400 : 0;
+    const finalPts = Math.max(0, 5000 - lifePenalty - timePenalty);
+
+    let bonusScore = 0;
+    if (finalPts === 5000) bonusScore = 350;
+    else if (finalPts >= 4000) bonusScore = 300;
+    else if (finalPts >= 3000) bonusScore = 200;
+
+    score += bonusScore;
+    updateHUD();
+    stageEval = { finalPts, bonusScore, lifePenalty, timePenalty, seconds };
+  }
+
+  function setReadyState() {
+    gameState = "READY";
+    paddle.width = paddle.baseWidth;
+    paddle.wideTimer = 0;
+    pierceTimer = 0;
+    items = [];
+    paddle.x = (canvas.width - paddle.width) / 2;
+    balls = [createBall(paddle.x + paddle.width / 2, paddle.y - 8, 0, 0)];
+  }
+
+  function launchBall() {
+    if (gameState !== "READY") return;
+    initAudio();
+    gameState = "PLAYING";
+    const speed = Math.min(8.5, 5 + (stage - 1) * 0.25);
+    const angle = (Math.random() * 0.6 - 0.3);
+    balls[0].dx = speed * Math.sin(angle);
+    balls[0].dy = -speed * Math.cos(angle);
+    sfx.paddle();
+  }
+
+  function togglePause() {
+    if (gameState === "PLAYING" || gameState === "READY") {
+      prevState = gameState;
+      gameState = "PAUSED";
+      pauseBtn.textContent = "RESUME";
+    } else if (gameState === "PAUSED") {
+      gameState = prevState;
+      pauseBtn.textContent = "PAUSE";
+    }
+  }
+
+  pauseBtn.addEventListener("click", (e) => { e.stopPropagation(); togglePause(); });
+
+  function resetGame() {
+    score = 0; lives = 3; stage = 1; heartShards = []; noItemStreak = 0;
+    nextHealStage = rollNextHealStage(0);
+    updateHUD(); initBricks(); setReadyState();
+  }
+
+  function updateHUD() {
+    let recordUpdated = false;
+    if (stage > bestStage) { bestStage = stage; recordUpdated = true; }
+    if (score > highScore) { highScore = score; recordUpdated = true; }
+    if (recordUpdated) saveRecords(bestStage, highScore);
+
+    scoreEl.textContent = `SCORE: ${score}`;
+    bestInfoEl.textContent = `BEST: ST.${bestStage} / ${highScore}`;
+    stageEl.textContent = `STAGE ${stage}`;
+    renderLivesHUD();
+  }
+  let rightPressed = false;
+  let leftPressed = false;
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowRight" || e.key === "Right" || e.key === "d" || e.key === "D") rightPressed = true;
+    else if (e.key === "ArrowLeft" || e.key === "Left" || e.key === "a" || e.key === "A") leftPressed = true;
+    else if (e.key === "ArrowUp" || e.key === "Up" || e.key === "w" || e.key === "W" || e.key === " ") {
+      e.preventDefault();
+      if (gameState === "READY") launchBall();
+      else if (gameState === "STAGE_CLEAR" && clearAnimFrame > 35) { stage++; updateHUD(); initBricks(); setReadyState(); }
+      else if (gameState === "GAMEOVER") resetGame();
+    } else if (e.key === "p" || e.key === "P" || e.key === "Escape") togglePause();
+  });
+
+  document.addEventListener("keyup", (e) => {
+    if (e.key === "ArrowRight" || e.key === "Right" || e.key === "d" || e.key === "D") rightPressed = false;
+    else if (e.key === "ArrowLeft" || e.key === "Left" || e.key === "a" || e.key === "A") leftPressed = false;
+  });
+
+  let touchStartX = 0;
+  let touchMoved = false;
+
+  function getCanvasX(clientX) {
+    const rect = canvas.getBoundingClientRect();
+    return (clientX - rect.left) * (canvas.width / rect.width);
+  }
+
+  function movePaddleTo(clientX) {
+    if (gameState !== "PLAYING" && gameState !== "READY") return;
+    const relativeX = getCanvasX(clientX);
+    if (relativeX >= 0 && relativeX <= canvas.width) {
+      paddle.x = relativeX - paddle.width / 2;
+      if (paddle.x < 0) paddle.x = 0;
+      if (paddle.x + paddle.width > canvas.width) paddle.x = canvas.width - paddle.width;
+    }
+  }
+
+  canvas.addEventListener("touchstart", (e) => {
+    e.preventDefault(); initAudio();
+    touchStartX = e.touches[0].clientX; touchMoved = false;
+    if (gameState === "STAGE_CLEAR" && clearAnimFrame > 35) { stage++; updateHUD(); initBricks(); setReadyState(); return; }
+    else if (gameState === "GAMEOVER") { resetGame(); return; }
+    movePaddleTo(e.touches[0].clientX);
+  }, { passive: false });
+
+  canvas.addEventListener("touchmove", (e) => {
+    e.preventDefault();
+    if (Math.abs(e.touches[0].clientX - touchStartX) > 5) touchMoved = true;
+    movePaddleTo(e.touches[0].clientX);
+  }, { passive: false });
+
+  canvas.addEventListener("touchend", (e) => {
+    e.preventDefault();
+    if (!touchMoved && gameState === "READY") launchBall();
+  });
+
+  canvas.addEventListener("click", () => {
+    initAudio();
+    if (gameState === "READY") launchBall();
+    else if (gameState === "STAGE_CLEAR" && clearAnimFrame > 35) { stage++; updateHUD(); initBricks(); setReadyState(); }
+    else if (gameState === "GAMEOVER") resetGame();
+  });
+
+  // 10回連続で出なかったら95%で排出
+  function spawnItem(x, y) {
+    const dropRate = noItemStreak >= 10 ? 0.95 : 0.125;
+    if (Math.random() > dropRate) {
+      noItemStreak++;
+      return;
+    }
+    noItemStreak = 0;
+    const spec = ITEM_TYPES[Math.floor(Math.random() * ITEM_TYPES.length)];
+    items.push({ x: x - 12, y: y, width: 24, height: 16, dy: 2.5, ...spec });
+  }
+
+  function applyItem(type) {
+    sfx.powerup();
+    score += 50;
+    updateHUD();
+    if (type === "WIDE") { paddle.width = 130; paddle.wideTimer = 600; }
+    else if (type === "MULTI") {
+      const base = balls[0];
+      if (base) {
+        const speed = Math.hypot(base.dx, base.dy);
+        balls.push(createBall(base.x, base.y, speed * 0.5, -speed * 0.86));
+        balls.push(createBall(base.x, base.y, -speed * 0.5, -speed * 0.86));
+      }
+    } else if (type === "PIERCE") pierceTimer = 480;
+  }
+
+  function collisionDetection() {
+    let activeBricks = 0;
+    for (let r = 0; r < bricks.length; r++) {
+      for (let c = 0; c < brickConfig.cols; c++) {
+        const b = bricks[r][c];
+        if (b.hp > 0) {
+          activeBricks++;
+          for (let i = 0; i < balls.length; i++) {
+            const ball = balls[i];
+            if (ball.x + ball.radius > b.x && ball.x - ball.radius < b.x + brickConfig.width &&
+                ball.y + ball.radius > b.y && ball.y - ball.radius < b.y + brickConfig.height) {
+              if (pierceTimer <= 0) ball.dy = -ball.dy;
+              b.hp--;
+              if (b.hp <= 0) {
+                if (b.isHeal) {
+                  sfx.heal();
+                  if (lives < MAX_LIVES) lives++;
+                  score += 100;
+                } else {
+                  sfx.brickBreak();
+                  score += 10 * b.maxHp;
+                  spawnItem(b.x + brickConfig.width / 2, b.y + brickConfig.height / 2);
+                }
+                activeBricks--;
+              } else {
+                sfx.brickHit();
+                score += 5;
+              }
+              updateHUD();
+              break;
+            }
+          }
+        }
+      }
+    }
+    if (activeBricks === 0) {
+      calculateStageEvaluation();
+      sfx.clear5k();
+      clearAnimFrame = 0;
+      gameState = "STAGE_CLEAR";
+    }
+  }
+  function drawBricks() {
+    for (let r = 0; r < bricks.length; r++) {
+      for (let c = 0; c < brickConfig.cols; c++) {
+        const b = bricks[r][c];
+        if (b.hp > 0) {
+          const brickX = c * (brickConfig.width + brickConfig.padding) + brickConfig.offsetLeft;
+          const brickY = r * (brickConfig.height + brickConfig.padding) + brickConfig.offsetTop;
+          b.x = brickX; b.y = brickY;
+          ctx.beginPath();
+          ctx.roundRect(brickX, brickY, brickConfig.width, brickConfig.height, 4);
+          ctx.fillStyle = b.color;
+          ctx.fill();
+
+          if (b.isHeal) {
+            ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 2; ctx.stroke();
+            drawPixelHeart(ctx, brickX + (brickConfig.width - 14) / 2, brickY + 4, 2, "#ffffff");
+          } else if (b.hp > 1) {
+            ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 2; ctx.stroke();
+            ctx.fillStyle = "#121212"; ctx.font = "bold 12px sans-serif"; ctx.textAlign = "center";
+            ctx.fillText(b.hp, brickX + brickConfig.width / 2, brickY + 14);
+          }
+          ctx.closePath();
+        }
+      }
+    }
+  }
+
+  function drawPaddle() {
+    ctx.beginPath();
+    ctx.roundRect(paddle.x, paddle.y, paddle.width, paddle.height, 7);
+    ctx.fillStyle = paddle.wideTimer > 0 ? "#50fa7b" : "#f8f8f2";
+    ctx.fill();
+    ctx.closePath();
+  }
+
+  function drawBalls() {
+    balls.forEach(ball => {
+      ctx.beginPath();
+      ctx.arc(ball.x, ball.y, ball.radius, 0, Math.PI * 2);
+      ctx.fillStyle = pierceTimer > 0 ? "#f1fa8c" : "#ffffff";
+      ctx.fill();
+      if (pierceTimer > 0) { ctx.strokeStyle = "#ff5555"; ctx.lineWidth = 2; ctx.stroke(); }
+      ctx.closePath();
+    });
+  }
+
+  function drawItems() {
+    items.forEach(item => {
+      ctx.beginPath();
+      ctx.roundRect(item.x, item.y, item.width, item.height, 4);
+      ctx.fillStyle = item.color;
+      ctx.fill();
+      ctx.closePath();
+      ctx.fillStyle = "#121212"; ctx.font = "bold 12px sans-serif"; ctx.textAlign = "center";
+      ctx.fillText(item.label, item.x + item.width / 2, item.y + 12);
+    });
+  }
+
+  function updateAndDrawHeartShards() {
+    for (let i = heartShards.length - 1; i >= 0; i--) {
+      const p = heartShards[i];
+      p.x += p.vx;
+      p.y += p.vy;
+      p.vy += 0.18;
+      p.alpha -= 0.018;
+      if (p.alpha <= 0) {
+        heartShards.splice(i, 1);
+        continue;
+      }
+      ctx.fillStyle = `rgba(255, 30, 30, ${p.alpha})`;
+      ctx.fillRect(p.x, p.y, p.size, p.size);
+    }
+  }
+
+  // GeoGuessr 5K風クリア評価画面（スコアボーナス表示付き）
+  function drawGeo5KClear() {
+    clearAnimFrame++;
+    const progress = Math.min(1, clearAnimFrame / 40);
+    const ease = 1 - Math.pow(1 - progress, 3);
+    const displayPts = Math.floor(stageEval.finalPts * ease);
+    const isPerfect = stageEval.finalPts === 5000;
+
+    ctx.fillStyle = "rgba(10, 14, 23, 0.88)";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    ctx.textAlign = "center";
+    ctx.fillStyle = "#a0aec0";
+    ctx.font = "bold 15px sans-serif";
+    ctx.fillText(`STAGE ${stage} EVALUATION`, canvas.width / 2, canvas.height / 2 - 90);
+
+    ctx.save();
+    if (progress >= 1 && isPerfect) {
+      ctx.shadowColor = "#ffd700";
+      ctx.shadowBlur = 24;
+    }
+    ctx.fillStyle = (progress >= 1 && isPerfect) ? "#ffd700" : "#ffffff";
+    ctx.font = "900 42px sans-serif";
+    ctx.fillText(`${displayPts.toLocaleString()} / 5,000 pts`, canvas.width / 2, canvas.height / 2 - 36);
+    ctx.restore();
+
+    if (progress >= 1) {
+      if (isPerfect) {
+        ctx.fillStyle = "#68d391";
+        ctx.font = "bold 18px sans-serif";
+        ctx.fillText("★ 5K PERFECT CLEAR! ★", canvas.width / 2, canvas.height / 2 + 4);
+      } else {
+        let details = [];
+        if (stageEval.lifePenalty > 0) details.push(`ミス ${stageLivesLost}回 (-${stageEval.lifePenalty})`);
+        if (stageEval.timePenalty > 0) details.push(`5分超過 (-${stageEval.timePenalty})`);
+        ctx.fillStyle = "#fc8181";
+        ctx.font = "bold 14px sans-serif";
+        ctx.fillText(details.join("  /  "), canvas.width / 2, canvas.height / 2 + 4);
+      }
+
+      // 評価ボーナス表示
+      ctx.fillStyle = stageEval.bonusScore > 0 ? "#f1fa8c" : "#718096";
+      ctx.font = "bold 16px sans-serif";
+      const bonusText = stageEval.bonusScore > 0 ? `SCORE BONUS: +${stageEval.bonusScore} pts` : "SCORE BONUS: +0 pts";
+      ctx.fillText(bonusText, canvas.width / 2, canvas.height / 2 + 34);
+
+      const mins = Math.floor(stageEval.seconds / 60);
+      const secs = String(stageEval.seconds % 60).padStart(2, "0");
+      ctx.fillStyle = "#cbd5e0";
+      ctx.font = "13px sans-serif";
+      ctx.fillText(`クリアタイム: ${mins}:${secs}`, canvas.width / 2, canvas.height / 2 + 60);
+
+      ctx.fillStyle = "#e2e8f0";
+      ctx.font = "15px sans-serif";
+      ctx.fillText("↑ / W / Space / タップ で次のステージへ", canvas.width / 2, canvas.height / 2 + 96);
+    }
+  }
+
+  function drawBlueGameOver() {
+    const grad = ctx.createLinearGradient(0, 0, 0, canvas.height);
+    grad.addColorStop(0, "rgba(4, 15, 38, 0.88)");
+    grad.addColorStop(1, "rgba(10, 36, 86, 0.94)");
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    ctx.textAlign = "center";
+    ctx.fillStyle = "#63b3ed";
+    ctx.font = "bold 42px sans-serif";
+    ctx.fillText("GAME OVER", canvas.width / 2, canvas.height / 2 - 36);
+
+    ctx.fillStyle = "#90cdf4";
+    ctx.font = "17px sans-serif";
+    ctx.fillText(`到達: STAGE ${stage}  (BEST: STAGE ${bestStage})`, canvas.width / 2, canvas.height / 2 + 6);
+
+    ctx.fillStyle = "#bee3f8";
+    ctx.font = "15px sans-serif";
+    ctx.fillText(`SCORE: ${score}  (HIGH: ${highScore})`, canvas.width / 2, canvas.height / 2 + 34);
+
+    ctx.fillStyle = "#4299e1";
+    ctx.font = "14px sans-serif";
+    ctx.fillText("タップ または Spaceキー で再挑戦", canvas.width / 2, canvas.height / 2 + 80);
+  }
+
+  function update() {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    drawBricks(); drawPaddle(); drawBalls(); drawItems();
+
+    if (gameState === "READY" || gameState === "PLAYING") {
+      if (rightPressed && paddle.x < canvas.width - paddle.width) paddle.x += paddle.speed;
+      else if (leftPressed && paddle.x > 0) paddle.x -= paddle.speed;
+      if (paddle.wideTimer > 0) { paddle.wideTimer--; if (paddle.wideTimer === 0) paddle.width = paddle.baseWidth; }
+      if (pierceTimer > 0) pierceTimer--;
+    }
+
+    if (gameState === "READY") {
+      balls[0].x = paddle.x + paddle.width / 2;
+      balls[0].y = paddle.y - balls[0].radius - 1;
+      ctx.fillStyle = "rgba(255, 255, 255, 0.85)"; ctx.font = "bold 16px sans-serif"; ctx.textAlign = "center";
+      ctx.fillText("↑ / W / Space / タップ で発射", canvas.width / 2, canvas.height / 2 + 80);
+    } else if (gameState === "PLAYING") {
+      stagePlayFrames++;
+      collisionDetection();
+
+      for (let i = balls.length - 1; i >= 0; i--) {
+        const ball = balls[i];
+        if (ball.x + ball.dx > canvas.width - ball.radius) {
+          ball.x = canvas.width - ball.radius;
+          ball.dx = -Math.abs(ball.dx);
+          sfx.wall();
+        } else if (ball.x + ball.dx < ball.radius) {
+          ball.x = ball.radius;
+          ball.dx = Math.abs(ball.dx);
+          sfx.wall();
+        }
+        if (ball.y + ball.dy < ball.radius) {
+          ball.y = ball.radius;
+          ball.dy = Math.abs(ball.dy);
+          sfx.wall();
+        } else if (ball.y + ball.dy > paddle.y - ball.radius) {
+          if (ball.x > paddle.x - ball.radius && ball.x < paddle.x + paddle.width + ball.radius && ball.y < paddle.y + paddle.height) {
+            const hitPoint = (ball.x - (paddle.x + paddle.width / 2)) / (paddle.width / 2);
+            const angle = hitPoint * (Math.PI / 3);
+            const speed = Math.min(9.5, Math.hypot(ball.dx, ball.dy) * 1.015);
+            ball.dx = speed * Math.sin(angle);
+            ball.dy = -speed * Math.cos(angle);
+            sfx.paddle();
+          } else if (ball.y + ball.dy > canvas.height - ball.radius) {
+            balls.splice(i, 1);
+          }
+        }
+        ball.x += ball.dx; ball.y += ball.dy;
+      }
+
+      if (balls.length === 0) {
+        lives--;
+        stageLivesLost++;
+        spawnHeartShatter(lives);
+        updateHUD();
+        if (lives <= 0) {
+          sfx.shatter();
+          setTimeout(() => sfx.gameover(), 220);
+          gameState = "GAMEOVER";
+        } else {
+          sfx.shatter();
+          setReadyState();
+        }
+      }
+
+      for (let i = items.length - 1; i >= 0; i--) {
+        const item = items[i];
+        item.y += item.dy;
+        if (item.x < paddle.x + paddle.width && item.x + item.width > paddle.x &&
+            item.y < paddle.y + paddle.height && item.y + item.height > paddle.y) {
+          applyItem(item.type); items.splice(i, 1);
+        } else if (item.y > canvas.height) items.splice(i, 1);
+      }
+    } else if (gameState === "PAUSED") {
+      ctx.fillStyle = "rgba(18, 18, 18, 0.75)";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = "#ffffff"; ctx.font = "bold 34px sans-serif"; ctx.textAlign = "center";
+      ctx.fillText("PAUSED", canvas.width / 2, canvas.height / 2 - 15);
+      ctx.fillStyle = "#cccccc"; ctx.font = "16px sans-serif";
+      ctx.fillText("P / Esc / RESUMEボタンで再開", canvas.width / 2, canvas.height / 2 + 25);
+    } else if (gameState === "STAGE_CLEAR") {
+      drawGeo5KClear();
+    } else if (gameState === "GAMEOVER") {
+      drawBlueGameOver();
+    }
+
+    updateAndDrawHeartShards();
+    requestAnimationFrame(update);
+  }
+
+  updateHUD();
+  initBricks();
+  setReadyState();
+  update();
+</script>
+</body>
+</html>
